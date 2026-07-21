@@ -111,8 +111,16 @@ task_show() {  # <id>
 }
 
 show_field() {  # <show-output> <field>
-  local output=$1 field=$2
-  printf '%s\n' "$output" | sed -n "s/^  $field: //p" | head -1
+  # tasks-axi quotes a rendered value only when it needs to (a comma-joined
+  # blocked_by list, an escaped body, a placeholder "-"), so an unstripped value
+  # matches for a single dependency and never matches for two. Strip one
+  # surrounding pair here, once, rather than at each call site.
+  local output=$1 field=$2 value
+  value=$(printf '%s\n' "$output" | sed -n "s/^  $field: //p" | head -1)
+  case "$value" in
+    '"'*'"') value=${value#\"}; value=${value%\"} ;;
+  esac
+  printf '%s\n' "$value"
 }
 
 origin_exists_here() {  # <origin-id>
@@ -205,7 +213,9 @@ verify_hold_durable() {  # <hold-id>
 
 verify_resolution_identity() {
   local id=$1 hold_body=$2 decision_digest=$3 routed_csv=$4 resolution_prefix resolution_fields recorded_digest recorded_routes
-  resolution_prefix='"Resolution recorded by fm-decision-hold.\nDecision digest: '
+  # show_field strips tasks-axi's surrounding quotes, so this anchors on the body
+  # text itself; the escaped newlines are still literal in the rendered value.
+  resolution_prefix='Resolution recorded by fm-decision-hold.\nDecision digest: '
   case "$hold_body" in
     "$resolution_prefix"*) resolution_fields=${hold_body#"$resolution_prefix"} ;;
     *) fail "captain hold $id has no retry identity record" ;;

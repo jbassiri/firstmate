@@ -276,6 +276,57 @@ EOF
   pass "captain holds are idempotent, distinct, teardown-safe, Bearings-visible, and durably routed before close"
 }
 
+# tasks-axi quotes a rendered field only when it needs to, so a task blocked by
+# ONE id renders `blocked_by: hold` and a task blocked by TWO renders
+# `blocked_by: "hold,other"`. Reading the quoted form literally made the
+# membership test unmatchable, and `resolve` refused a genuinely present
+# dependency edge - the sanctioned path for closing a captain decision. Both
+# shapes must resolve, and the unrelated blocker must survive untouched.
+test_resolve_reads_quoted_and_unquoted_dependency_lists() {
+  local home id hold show
+  home=$(make_home resolve-dep-list)
+  id=sample-route-review
+  mkdir -p "$home/data/$id"
+  tasks_in "$home" add "$id" "Investigate sample routing" --kind scout --repo sample --start >/dev/null \
+    || fail "could not create the origin investigation"
+  hold=$(run_decisions "$home" hold "$id" route \
+    --title "Choose the sample route" --reason "captain must choose a route") \
+    || fail "could not create the captain hold"
+  printf 'Use route north for the sample system.\n' > "$home/route-decision.txt"
+
+  # Single dependency: the unquoted rendering.
+  tasks_in "$home" add sample-route-single "Apply the selected sample route" \
+    --kind ship --repo sample --blocked-by "$hold" >/dev/null \
+    || fail "could not create single-dependency work"
+  show=$(tasks_in "$home" show sample-route-single --full)
+  assert_contains "$show" "blocked_by: $hold" "single-dependency fixture is not rendered unquoted"
+
+  # Two dependencies: the quoted rendering, with a blocker the decision must not touch.
+  tasks_in "$home" add sample-other-prereq "Unrelated sample prerequisite" \
+    --kind ship --repo sample >/dev/null \
+    || fail "could not create the unrelated blocker"
+  tasks_in "$home" add sample-route-multi "Apply the sample route after the prerequisite" \
+    --kind ship --repo sample --blocked-by "$hold" --blocked-by sample-other-prereq >/dev/null \
+    || fail "could not create multi-dependency work"
+  show=$(tasks_in "$home" show sample-route-multi --full)
+  assert_contains "$show" "blocked_by: \"" "multi-dependency fixture is not rendered quoted"
+
+  run_decisions "$home" resolve "$id" route --decision-file "$home/route-decision.txt" \
+    --routed-to sample-route-single --routed-to sample-route-multi \
+    > "$home/resolve.out" 2> "$home/resolve.err" \
+    || fail "resolve refused genuinely blocked work: $(cat "$home/resolve.err")"
+
+  show=$(tasks_in "$home" show "$hold" --full)
+  assert_contains "$show" "state: done" "resolved hold did not close"
+  assert_contains "$show" "Resolution recorded by fm-decision-hold" "resolved hold lost the decision record"
+  show=$(tasks_in "$home" show sample-route-single --full)
+  assert_contains "$show" "blocked: no" "single-dependency work was not released"
+  show=$(tasks_in "$home" show sample-route-multi --full)
+  assert_contains "$show" "blocked: yes" "the unrelated blocker was cleared along with the decision"
+  assert_contains "$show" "blocked_by: sample-other-prereq" "multi-dependency work lost the wrong edge"
+  pass "resolve closes a captain decision from both quoted and unquoted dependency lists"
+}
+
 test_scout_teardown_always_requires_inventory_verification() {
   local home id
   home=$(make_home unconditional-teardown)
@@ -456,6 +507,7 @@ EOF
 }
 
 test_uninventoried_report_decision_refuses_completion
+test_resolve_reads_quoted_and_unquoted_dependency_lists
 test_scout_teardown_always_requires_inventory_verification
 test_structured_holds_survive_teardown_and_route_resolution
 test_origin_slug_validation_precedes_path_construction

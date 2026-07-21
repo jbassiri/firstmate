@@ -31,8 +31,17 @@ That is the same identity-matched live lock and fresh beacon check used by `bin/
 A stale beacon blocks even if a watcher pid is still live.
 A fresh leftover beacon blocks if the watcher lock is missing, dead, or identity-mismatched.
 
+One state is not an outage: a watcher being armed right now.
+The primary launches `bin/fm-watch-arm.sh` as its own background task and the turn ends milliseconds later, while the forked watcher still needs a moment to claim the singleton lock.
+The beacon does not cover that window, because it still carries the mtime of the watcher that just exited on a wake, so the guard used to report "no live watcher" against a beacon seconds old on nearly every re-arm.
+An alarm that wrong that often stops being read, which is a worse failure than the noise itself.
+`bin/fm-watch-arm.sh` therefore publishes an arming claim at `state/.watch.arming` before it forks the watcher, and clears it as soon as the outcome is known.
+The guard tolerates that claim only as positive evidence, never as a grace period: `fm_watcher_arming_active <state-dir> <arm-path> [home] [window]` from `bin/fm-wake-lib.sh` requires a live, identity-matched arm process of this home, at this arm path, within a window bounded by the arm's own confirm timeout.
+An expired claim, a dead or recycled arm pid, another home, or another arm path all fail it, so a genuinely dead watcher with no arm behind it still blocks the turn end.
+
 `FM_STATE_OVERRIDE` wins over `FM_HOME/state`, and `FM_HOME` wins over repo-root `state/`.
 `FM_GUARD_GRACE` controls the beacon freshness window and defaults to 300 seconds.
+`FM_ARM_CLAIM_WINDOW` overrides the arming-claim window, which otherwise derives from `FM_ARM_CONFIRM_TIMEOUT` plus a small margin.
 If `jq` is missing or hook stdin is empty, the guard fails open and exits 0 because it cannot safely read loop-guard fields.
 
 ## Harness Integrations

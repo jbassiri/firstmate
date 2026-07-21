@@ -44,6 +44,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 GRACE=${FM_GUARD_GRACE:-300}
 WATCH="$SCRIPT_DIR/fm-watch.sh"
+ARM="$SCRIPT_DIR/fm-watch-arm.sh"
 
 # shellcheck source=bin/fm-supervision-lib.sh
 . "$SCRIPT_DIR/fm-supervision-lib.sh"
@@ -115,6 +116,14 @@ fi
 fm_supervision_status "$STATE" "$GRACE"
 [ "$FM_SUP_IN_FLIGHT" -gt 0 ] || exit 0
 fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME" && exit 0
+# A watcher being armed right now is supervision arriving, not supervision off.
+# The primary launches bin/fm-watch-arm.sh as a background task and the turn ends
+# milliseconds later, while the forked watcher still needs a moment to claim the
+# lock, so without this the guard alarmed on nearly every re-arm and taught its
+# reader to ignore it. This tolerates only a live, identity-matched, unexpired
+# arming claim from THIS home's arm (fm-wake-lib.sh owns the check); with no such
+# process the guard still blocks, so a genuinely dead watcher is still caught.
+fm_watcher_arming_active "$STATE" "$ARM" "$FM_HOME" && exit 0
 
 afk=0
 [ -e "$STATE/.afk" ] && afk=1

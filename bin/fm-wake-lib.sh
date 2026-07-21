@@ -79,6 +79,105 @@ fm_watcher_healthy() {
   return 0
 }
 
+# --- watcher arming claim ---------------------------------------------------
+# A freshly forked watcher needs a moment to claim the singleton lock, so between
+# the fork and that claim NO watcher holds the lock even though supervision is
+# genuinely coming up. The liveness beacon does not close that hole: it still
+# carries the mtime of the watcher that just exited on a wake, so a turn-end
+# check landing in the window sees a seconds-old beacon AND no lock holder - the
+# exact self-contradicting reading that made the turn-end alarm fire on nearly
+# every re-arm.
+# bin/fm-watch-arm.sh publishes an arming claim naming its OWN live process
+# before it forks, and clears it as soon as the outcome is known. The claim is
+# positive evidence that a specific live process is bringing a watcher up, never
+# a blanket grace period: an expired claim, a dead or recycled arm pid, another
+# home, or another arm path all fail the check, so a genuinely absent watcher
+# still reads as absent.
+# The claim file holds exactly four lines: pid, fm-home, arm-path, pid-identity.
+FM_ARM_CLAIM_MARGIN=5
+
+# Canonical spelling of a path, so two spellings of the same home or script - a
+# doubled slash inherited from TMPDIR, a trailing slash, a symlinked parent - do
+# not silently defeat the identity comparisons below. Falls back to the string as
+# given when the path cannot be resolved.
+fm_path_canonical() {  # <path>
+  local path=$1 dir base resolved
+  [ -n "$path" ] || return 1
+  if [ -d "$path" ]; then
+    resolved=$(cd "$path" 2>/dev/null && pwd -P) || resolved=
+    printf '%s\n' "${resolved:-$path}"
+    return 0
+  fi
+  dir=$(dirname "$path")
+  base=$(basename "$path")
+  resolved=$(cd "$dir" 2>/dev/null && pwd -P) || resolved=
+  if [ -n "$resolved" ]; then
+    printf '%s/%s\n' "$resolved" "$base"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
+fm_watcher_arming_path() {  # <state>
+  printf '%s/.watch.arming\n' "$1"
+}
+
+# Window a published claim stays believable: the arm's own confirm timeout plus a
+# small margin, so a claim can never outlive the confirm phase that justifies it.
+fm_watcher_arming_window() {
+  printf '%s\n' "${FM_ARM_CLAIM_WINDOW:-$(( ${FM_ARM_CONFIRM_TIMEOUT:-10} + FM_ARM_CLAIM_MARGIN ))}"
+}
+
+fm_watcher_arming_publish() {  # <state> <arm-path> [home]
+  local state=$1 arm_path=$2 home=${3:-$FM_HOME} claim pid identity tmp
+  claim=$(fm_watcher_arming_path "$state")
+  pid=$(fm_current_pid)
+  identity=$(fm_pid_identity "$pid") || return 1
+  home=$(fm_path_canonical "$home")
+  arm_path=$(fm_path_canonical "$arm_path")
+  tmp="$claim.tmp.$pid"
+  printf '%s\n%s\n%s\n%s\n' "$pid" "$home" "$arm_path" "$identity" > "$tmp" 2>/dev/null || {
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  }
+  mv -f "$tmp" "$claim" 2>/dev/null || {
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  }
+}
+
+fm_watcher_arming_clear() {  # <state>
+  rm -f "$(fm_watcher_arming_path "$1")" 2>/dev/null || true
+}
+
+# True iff THIS home has a live, unexpired arming claim from a genuine arm
+# process. Sets FM_WATCHER_ARMING_PID on success.
+FM_WATCHER_ARMING_PID=
+fm_watcher_arming_active() {  # <state> <arm-path> [home] [window]
+  local state=$1 arm_path=$2 home=${3:-$FM_HOME} window=${4:-}
+  local claim pid claim_home claim_path claim_identity
+  FM_WATCHER_ARMING_PID=
+  [ -n "$window" ] || window=$(fm_watcher_arming_window)
+  claim=$(fm_watcher_arming_path "$state")
+  [ -L "$claim" ] && return 1
+  [ -f "$claim" ] || return 1
+  [ "$(fm_path_age "$claim")" -lt "$window" ] || return 1
+  {
+    IFS= read -r pid
+    IFS= read -r claim_home
+    IFS= read -r claim_path
+    IFS= read -r claim_identity
+  } < "$claim" 2>/dev/null || return 1
+  [ "$claim_home" = "$(fm_path_canonical "$home")" ] || return 1
+  [ "$claim_path" = "$(fm_path_canonical "$arm_path")" ] || return 1
+  [ -n "$claim_identity" ] || return 1
+  fm_pid_alive "$pid" || return 1
+  [ "$(fm_pid_identity "$pid")" = "$claim_identity" ] || return 1
+  # shellcheck disable=SC2034 # Read by callers after fm_watcher_arming_active returns.
+  FM_WATCHER_ARMING_PID=$pid
+  return 0
+}
+
 fm_lock_clean_known_files() {
   local lockdir=$1
   rm -f \

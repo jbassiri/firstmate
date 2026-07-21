@@ -19,6 +19,27 @@ set -u
 TMP_ROOT=$(fm_test_tmproot fm-turnend-guard)
 fm_git_identity fmtest fmtest@example.invalid
 
+# Real-process reaper. Some cases below start genuine arm/watcher processes, and
+# fail() aborts the whole file, so reaping must not depend on a test reaching its
+# own cleanup. Only pids this file started are signalled - never a pattern kill,
+# which would reach other firstmate homes' watchers. Killing a tracked arm also
+# tears down the watcher it forked, through the arm's own TERM handler.
+FM_GUARD_TEST_PIDS=()
+
+track_test_pid() {  # <pid>
+  FM_GUARD_TEST_PIDS+=("$1")
+}
+
+guard_test_cleanup() {
+  local p
+  for p in "${FM_GUARD_TEST_PIDS[@]:-}"; do
+    [ -n "$p" ] || continue
+    kill "$p" 2>/dev/null || true
+  done
+  fm_test_cleanup
+}
+trap guard_test_cleanup EXIT
+
 REQUIRED_REASON='resume supervision with bin/fm-watch-arm.sh as its own Claude Code background task'
 
 # --- PREDICATE: bin/fm-supervision-lib.sh -----------------------------------
@@ -234,6 +255,7 @@ test_hook_silent_with_live_lock_and_fresh_beacon() {
   : > "$dir/state/task1.meta"
   sleep 60 &
   pid=$!
+  track_test_pid "$pid"
   identity=$(watcher_identity "$dir" "$pid") || {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -249,12 +271,165 @@ test_hook_silent_with_live_lock_and_fresh_beacon() {
   pass "fm-turnend-guard: silent no-op with a live watcher lock and fresh beacon"
 }
 
+# --- watcher-arm launch window ----------------------------------------------
+#
+# Regression for the alarm that cried wolf: the primary launches
+# bin/fm-watch-arm.sh as a background task and the turn ends milliseconds later,
+# while the forked watcher still needs a moment to claim the lock. The guard used
+# to report "no live watcher" against a beacon seconds old on nearly every
+# re-arm. It must stay silent only for a genuine live arm, and must still block
+# whenever no arm process is really there.
+
+# Publish an arming claim of the exact shape bin/fm-watch-arm.sh writes.
+record_arming_claim() {  # <dir> <pid> <identity> [home] [arm-path]
+  # Canonical spellings, exactly as bin/fm-watch-arm.sh publishes them.
+  local dir=$1 pid=$2 identity=$3 home=${4:-} arm_path=${5:-} bin_dir
+  bin_dir=$(cd "$dir/bin" && pwd -P)
+  [ -n "$home" ] || home=$(cd "$dir" && pwd -P)
+  [ -n "$arm_path" ] || arm_path="$bin_dir/fm-watch-arm.sh"
+  printf '%s\n%s\n%s\n%s\n' "$pid" "$home" "$arm_path" "$identity" > "$dir/state/.watch.arming"
+}
+
+test_hook_silent_while_a_live_arm_is_launching_a_watcher() {
+  local dir pid identity out status
+  dir=$(make_primary_dir "$TMP_ROOT/hook-arming-live")
+  : > "$dir/state/task1.meta"
+  touch "$dir/state/.last-watcher-beat"
+  sleep 60 &
+  pid=$!
+  track_test_pid "$pid"
+  identity=$(watcher_identity "$dir" "$pid") || {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "could not identify the arming process"
+  }
+  record_arming_claim "$dir" "$pid" "$identity"
+  out=$(run_hook "$dir" false); status=$?
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  expect_code 0 "$status" "hook must stay silent while a live arm is bringing a watcher up"
+  [ -z "$out" ] || fail "hook produced output during a genuine arm launch window: $out"
+  pass "fm-turnend-guard: silent inside a live watcher-arm launch window"
+}
+
+test_hook_blocks_on_a_dead_or_foreign_arming_claim() {
+  local dir pid identity out status row
+  dir=$(make_primary_dir "$TMP_ROOT/hook-arming-invalid")
+  : > "$dir/state/task1.meta"
+  touch "$dir/state/.last-watcher-beat"
+  sleep 60 &
+  pid=$!
+  track_test_pid "$pid"
+  identity=$(watcher_identity "$dir" "$pid") || {
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "could not identify the arming process"
+  }
+  for row in dead-pid wrong-identity other-home other-arm-path expired; do
+    case "$row" in
+      dead-pid) record_arming_claim "$dir" "$(nonexistent_pid)" "$identity" ;;
+      wrong-identity) record_arming_claim "$dir" "$pid" "some other process identity" ;;
+      other-home) record_arming_claim "$dir" "$pid" "$identity" "$dir/not-this-home" ;;
+      other-arm-path) record_arming_claim "$dir" "$pid" "$identity" "" "$dir/bin/some-other-arm.sh" ;;
+      expired)
+        record_arming_claim "$dir" "$pid" "$identity"
+        touch -t 202001010000 "$dir/state/.watch.arming"
+        ;;
+    esac
+    out=$(run_hook "$dir" false); status=$?
+    expect_code 2 "$status" "hook must still block on a $row arming claim"
+    assert_contains "$out" "$REQUIRED_REASON" "block reason must survive a $row arming claim"
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pass "fm-turnend-guard: an arming claim never excuses a genuinely absent watcher"
+}
+
+# End to end over the REAL bin/fm-watch-arm.sh and bin/fm-watch.sh, because the
+# defect lived in the seam between them and the guard, not in either alone.
+test_hook_silent_immediately_after_real_watch_arm_returns() {
+  local dir bin_dir fakebin armout armpid i out status watchpid
+  dir=$(make_primary_dir "$TMP_ROOT/hook-arm-e2e")
+  # One spelling of the home for both the arm and the hook, so the watcher lock's
+  # recorded fm-home matches what the hook resolves.
+  dir=$(cd "$dir" && pwd)
+  bin_dir="$dir/bin"
+  cp "$ROOT"/bin/*.sh "$bin_dir/"
+  cp -R "$ROOT/bin/backends" "$bin_dir/backends"
+  chmod +x "$bin_dir"/*.sh
+  # Hold the forked watcher back for a deterministic launch window, so the hook
+  # below lands with the claim published and the lock provably still unclaimed -
+  # the exact instant the guard used to contradict itself - instead of racing it.
+  {
+    head -1 "$ROOT/bin/fm-watch.sh"
+    # shellcheck disable=SC2016 # The delay must reach the copied script unexpanded.
+    printf 'sleep "${FM_TEST_WATCH_START_DELAY:-0}"\n'
+    tail -n +2 "$ROOT/bin/fm-watch.sh"
+  } > "$bin_dir/fm-watch.sh"
+  chmod +x "$bin_dir/fm-watch.sh"
+  fakebin=$(fm_fakebin "$TMP_ROOT/hook-arm-e2e-fakebin")
+  fm_fake_exit0 "$fakebin" tmux
+  : > "$dir/state/task1.meta"
+  # The watcher that just exited on a wake left a seconds-old beacon behind: the
+  # exact state that made the old guard contradict itself.
+  touch "$dir/state/.last-watcher-beat"
+  armout="$TMP_ROOT/hook-arm-e2e-arm.out"
+  PATH="$fakebin:$PATH" FM_HOME="$dir" FM_POLL=5 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=999999 \
+    FM_HEARTBEAT=999999 FM_TEST_WATCH_START_DELAY=3 FM_ARM_CONFIRM_TIMEOUT=20 \
+    bash "$bin_dir/fm-watch-arm.sh" > "$armout" 2>&1 &
+  armpid=$!
+  track_test_pid "$armpid"
+  i=0
+  while [ "$i" -lt 100 ] && [ ! -f "$dir/state/.watch.arming" ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  [ -f "$dir/state/.watch.arming" ] || fail "real arm published no arming claim: $(cat "$armout")"
+  [ ! -f "$dir/state/.watch.lock/pid" ] || fail "fixture watcher claimed the lock before the window could be observed"
+  # The Stop hook fires here: watcher forked, lock not yet claimed, and the beacon
+  # from the watcher that just exited still seconds old.
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 0 "$status" "hook blocked during a real watcher-arm launch window: $out"
+  [ -z "$out" ] || fail "hook produced output during a real arm launch: $out"
+  i=0
+  while [ "$i" -lt 100 ]; do
+    grep -q 'watcher: ' "$armout" 2>/dev/null && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+  # Track the forked watcher directly too, so the reaper reaches it even if this
+  # test aborts before its own teardown.
+  watchpid=$(cat "$dir/state/.watch.lock/pid" 2>/dev/null || true)
+  [ -n "$watchpid" ] && track_test_pid "$watchpid"
+  grep -q 'watcher: started' "$armout" \
+    || fail "real arm did not start a watcher: $(cat "$armout")"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 0 "$status" "hook blocked with a confirmed live watcher: $out"
+  # Now take supervision genuinely down: the guard must fire again. Home-scoped
+  # pids only - never a broad pattern kill, which would reach sibling homes.
+  kill "$armpid" 2>/dev/null || true
+  wait "$armpid" 2>/dev/null || true
+  [ -n "$watchpid" ] && kill "$watchpid" 2>/dev/null
+  i=0
+  while [ "$i" -lt 100 ] && kill -0 "$watchpid" 2>/dev/null; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  rm -f "$dir/state/.watch.arming"
+  touch "$dir/state/.last-watcher-beat"
+  out=$(run_hook "$dir" false); status=$?
+  expect_code 2 "$status" "hook must block once the watcher is genuinely gone"
+  assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
+  pass "fm-turnend-guard: silent right after a real arm, still blocks when the watcher is gone"
+}
+
 test_hook_blocks_with_live_lock_and_stale_beacon() {
   local dir pid identity out status
   dir=$(make_primary_dir "$TMP_ROOT/hook-live-lock-stale")
   : > "$dir/state/task1.meta"
   sleep 60 &
   pid=$!
+  track_test_pid "$pid"
   identity=$(watcher_identity "$dir" "$pid") || {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -395,6 +570,7 @@ test_hook_secondmate_reinvoke_recovery_loop() {
   : > "$dir/state/child1.meta"
   sleep 60 &
   pid=$!
+  track_test_pid "$pid"
   identity=$(watcher_identity "$dir" "$pid") || {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -895,6 +1071,9 @@ test_hook_blocks_when_fresh_beacon_has_no_live_lock
 test_hook_blocks_when_dead_lock_has_fresh_beacon
 test_hook_silent_with_live_lock_and_fresh_beacon
 test_hook_blocks_with_live_lock_and_stale_beacon
+test_hook_silent_while_a_live_arm_is_launching_a_watcher
+test_hook_blocks_on_a_dead_or_foreign_arming_claim
+test_hook_silent_immediately_after_real_watch_arm_returns
 test_hook_blocks_when_unhealthy_in_primary
 test_hook_blocks_from_fm_home_state
 test_hook_x_mode_reason_sources_cadence

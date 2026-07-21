@@ -29,6 +29,11 @@
 #   watcher: healthy pid=<N> (beacon <age>s)             - restart mode found a live+fresh
 #                                                          watcher it did not own
 #   watcher: FAILED - no live watcher with a fresh beacon  - could not confirm one
+# While it forks and confirms, it publishes a home-scoped arming claim naming its
+# own live process (state/.watch.arming, written before the fork and cleared as
+# soon as the outcome is known), so a turn-end check landing inside the launch
+# window can tell a watcher coming up from supervision genuinely being off. The
+# claim is owned by fm-wake-lib.sh's arming-claim helpers.
 # It NEVER reports started/attached/healthy off a stale beacon or a dead/reused pid: a
 # stale-beacon or dead-pid holder either self-heals (the fresh child steals the
 # dead lock per the singleton self-eviction/steal path and is confirmed) or this
@@ -54,6 +59,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/fm-wake-lib.sh"
 
 WATCH="$SCRIPT_DIR/fm-watch.sh"
+ARM_PATH="$SCRIPT_DIR/fm-watch-arm.sh"
 WATCH_LOCK="$STATE/.watch.lock"
 BEAT="$STATE/.last-watcher-beat"
 # "Fresh" reuses the guard's threshold so there is one definition of liveness.
@@ -171,6 +177,7 @@ fi
 child=
 child_out=
 cleanup_child() {
+  fm_watcher_arming_clear "$STATE"
   if [ -n "$child" ] && fm_pid_alive "$child"; then
     kill -TERM "$child" 2>/dev/null || true
   fi
@@ -185,6 +192,14 @@ child_out=$(mktemp "$STATE/.watch-arm-output.XXXXXX") || {
   echo "watcher: FAILED - no live watcher with a fresh beacon"
   exit 1
 }
+# Publish the arming claim BEFORE the fork, so no instant of the launch window is
+# unaccounted for, and clear it the moment the confirm phase resolves either way.
+# A turn-end check landing inside the window can then tell "supervision is coming
+# up right now" from "supervision is off"; see fm-wake-lib.sh's arming-claim
+# block and docs/turnend-guard.md.
+fm_watcher_arming_publish "$STATE" "$ARM_PATH" "$FM_HOME" || true
+trap 'fm_watcher_arming_clear "$STATE"' EXIT
+
 "$WATCH" >"$child_out" &
 child=$!
 child_done=0
@@ -196,6 +211,9 @@ deadline=$(( $(date +%s) + CONFIRM_TIMEOUT ))
 while :; do
   if healthy_watcher; then
     if [ "$HEALTHY_PID" = "$child" ]; then
+      # Confirmed: the lock itself is now the evidence, so retire the claim
+      # rather than leave it standing for the watcher's whole life.
+      fm_watcher_arming_clear "$STATE"
       echo "watcher: started pid=$child (beacon fresh)"
       wait "$child"
       rc=$?
@@ -204,6 +222,7 @@ while :; do
       exit "$rc"
     fi
     # Another watcher won the singleton; our child stood down.
+    fm_watcher_arming_clear "$STATE"
     if [ "$mode" = arm ]; then
       report_attached
       wait "$child" 2>/dev/null || true
