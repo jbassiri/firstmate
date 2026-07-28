@@ -22,6 +22,48 @@ mark_pr_check_migration_complete() {
   chmod 0600 "$state/.pr-check-migration-scan-v1" "$state/.pr-check-migration-v1"
 }
 
+# run_lock_winner <state> <lib> <lockdir> <winfile> <helddir> <hold_secs>: one
+# single-shot lock contender, to be launched with `&`. On acquiring the lock it
+# drops a unique held-marker under <helddir> for the entire time it holds the lock,
+# appends its pid to <winfile> (a cumulative winner tally), holds for <hold_secs>,
+# then clears its held-marker just before exiting. A loser exits immediately
+# without marking. The held-marker window brackets exactly the interval this
+# process is a live lock holder, so a concurrent sampler can measure how many
+# holders are ever live at once - the real mutual-exclusion property, which is
+# distinct from a cumulative winner count. A dead-pid lock is legitimately
+# reclaimable, so a cumulative winner count above one is correct behavior, not a
+# mutex violation; only two *simultaneously* live holders would be a real break.
+run_lock_winner() {
+  local state=$1 lib=$2 lockdir=$3 winfile=$4 held=$5 hold=$6
+  FM_STATE_OVERRIDE="$state" bash -c '
+    . "$1"
+    if fm_lock_try_acquire "$2"; then
+      pid=${BASHPID:-$$}
+      : > "$4/$pid"
+      printf "%s\n" "$pid" >> "$3"
+      sleep "$5"
+      rm -f "$4/$pid"
+    fi
+  ' _ "$lib" "$lockdir" "$winfile" "$held" "$hold"
+}
+
+# max_held_sampler <helddir> <maxfile> <stopfile>: launched with `&`, polls
+# <helddir> until <stopfile> appears and records into <maxfile> the running maximum
+# number of simultaneously present held-markers, i.e. the most lock holders ever
+# live at the same instant.
+max_held_sampler() {
+  local held=$1 maxfile=$2 stop=$3 n max=0
+  printf '0\n' > "$maxfile"
+  while [ ! -e "$stop" ]; do
+    n=$(find "$held" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$n" -gt "$max" ]; then
+      max=$n
+      printf '%s\n' "$max" > "$maxfile"
+    fi
+    sleep 0.02
+  done
+}
+
 
 test_singleton_start() {
   local dir state fakebin out1 out2 pid1 pid2 live i
@@ -169,33 +211,81 @@ test_guard_warnings() {
 }
 
 test_lock_single_winner_under_concurrency() {
-  local dir state lockdir marker i pids pid wins
+  # The real mutual-exclusion property is "at most one LIVE holder at any instant",
+  # NOT "exactly one cumulative winner over the whole run". The old count-cumulative
+  # assertion flaked (~23% under load, 0% idle): once a winner holds for its window
+  # and dies, its lock names a dead pid, which a late single-shot contender then
+  # legitimately reclaims - correct behavior, but a second cumulative "winner". The
+  # primitive is sound (atomic ln -s at fm-wake-lib.sh:193 + mid-acquire grace +
+  # live-holder refusal); do NOT change bin/fm-wake-lib.sh. Assert simultaneity with
+  # held-markers plus a sampler instead. See the deterministic companion
+  # test_lock_sequential_reclaim_is_not_double_win for the property in isolation.
+  local dir state lockdir held marker maxfile stop sampler i pids pid wins max
   dir=$(make_case lock-concurrency)
   state="$dir/state"
   lockdir="$state/.contend.lock"
+  held="$dir/held"
+  mkdir -p "$held"
   marker="$dir/wins"
   : > "$marker"
+  maxfile="$dir/maxheld"
+  stop="$dir/stop"
+  max_held_sampler "$held" "$maxfile" "$stop" &
+  sampler=$!
   pids=
   i=1
   while [ "$i" -le 40 ]; do
-    FM_STATE_OVERRIDE="$state" bash -c '
-      . "$1"
-      if fm_lock_try_acquire "$2"; then
-        printf "%s\n" "$$" >> "$3"
-        # Stay alive so the held lock names a live pid for the whole window;
-        # otherwise a late contender could legitimately reclaim a dead-pid lock.
-        sleep 1
-      fi
-    ' _ "$LIB" "$lockdir" "$marker" &
+    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 1 &
     pids="$pids $!"
     i=$((i + 1))
   done
   for pid in $pids; do
     wait "$pid" 2>/dev/null || true
   done
+  : > "$stop"
+  wait "$sampler" 2>/dev/null || true
+  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
   wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
-  [ "$wins" -eq 1 ] || fail "expected exactly one lock winner under concurrency, got $wins"
-  pass "concurrent fm_lock_try_acquire yields exactly one winner"
+  [ "$max" -le 1 ] || fail "expected at most one simultaneous live lock holder, saw $max"
+  [ "$wins" -ge 1 ] || fail "no contender ever acquired the lock under concurrency"
+  pass "concurrent fm_lock_try_acquire never allows two simultaneous live holders"
+}
+
+test_lock_sequential_reclaim_is_not_double_win() {
+  # Deterministic form of the flake the concurrent test hit under load, and the
+  # proof that the simultaneity assertion captures the property a cumulative count
+  # missed. Winner 1 takes the lock, holds, and exits; only AFTER it is guaranteed
+  # dead does a single-shot Winner 2 run, reading the dead-pid lock and legitimately
+  # reclaiming it. Cumulative winners = 2 (which the old assertion wrongly failed
+  # on), yet the two holders never overlap, so at most one is ever live - exactly
+  # what is correct. This pins that a dead-pid reclaim is not a mutex violation.
+  local dir state lockdir held marker maxfile stop sampler w1 w2 wins max
+  dir=$(make_case lock-sequential-reclaim)
+  state="$dir/state"
+  lockdir="$state/.contend.lock"
+  held="$dir/held"
+  mkdir -p "$held"
+  marker="$dir/wins"
+  : > "$marker"
+  maxfile="$dir/maxheld"
+  stop="$dir/stop"
+  max_held_sampler "$held" "$maxfile" "$stop" &
+  sampler=$!
+  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 0.3 &
+  w1=$!
+  wait "$w1" 2>/dev/null || true
+  # Winner 1 is now dead; its lock pid is a dead numeric pid past mid-acquire grace,
+  # so the reclaim below is deterministic (mirrors test_lock_steals_dead_pid_lock).
+  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 0.3 &
+  w2=$!
+  wait "$w2" 2>/dev/null || true
+  : > "$stop"
+  wait "$sampler" 2>/dev/null || true
+  wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
+  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
+  [ "$wins" -eq 2 ] || fail "expected two sequential cumulative winners, got $wins"
+  [ "$max" -le 1 ] || fail "sequential reclaimers overlapped as live holders (saw $max)"
+  pass "sequential dead-pid reclaim is one live holder at a time, not a double winner"
 }
 
 test_lock_steals_dead_pid_lock() {
@@ -218,34 +308,43 @@ test_lock_steals_dead_pid_lock() {
 }
 
 test_lock_stale_steal_single_winner_under_concurrency() {
-  local dir state lockdir dead marker i pids pid wins
+  # Same simultaneity property as test_lock_single_winner_under_concurrency, but
+  # every contender starts by stealing a pre-seeded dead-pid lock. Cumulative
+  # counting flaked here for the identical reason (a late stealer legitimately
+  # reclaims after an earlier one holds its window and dies); assert at most one
+  # live holder at any instant instead.
+  local dir state lockdir dead held marker maxfile stop sampler i pids pid wins max
   dir=$(make_case lock-stale-concurrency)
   state="$dir/state"
   lockdir="$state/.contend.lock"
-  marker="$dir/wins"
   dead=$(dead_pid)
   mkdir "$lockdir"
   printf '%s\n' "$dead" > "$lockdir/pid"
+  held="$dir/held"
+  mkdir -p "$held"
+  marker="$dir/wins"
   : > "$marker"
+  maxfile="$dir/maxheld"
+  stop="$dir/stop"
+  max_held_sampler "$held" "$maxfile" "$stop" &
+  sampler=$!
   pids=
   i=1
   while [ "$i" -le 40 ]; do
-    FM_STATE_OVERRIDE="$state" bash -c '
-      . "$1"
-      if fm_lock_try_acquire "$2"; then
-        printf "%s\n" "${BASHPID:-$$}" >> "$3"
-        sleep 1
-      fi
-    ' _ "$LIB" "$lockdir" "$marker" &
+    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 1 &
     pids="$pids $!"
     i=$((i + 1))
   done
   for pid in $pids; do
     wait "$pid" 2>/dev/null || true
   done
+  : > "$stop"
+  wait "$sampler" 2>/dev/null || true
+  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
   wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
-  [ "$wins" -eq 1 ] || fail "expected exactly one stale-lock stealer, got $wins"
-  pass "concurrent stale-lock steal yields exactly one winner"
+  [ "$max" -le 1 ] || fail "expected at most one simultaneous stale-lock stealer, saw $max"
+  [ "$wins" -ge 1 ] || fail "no contender ever stole the dead-pid lock under concurrency"
+  pass "concurrent stale-lock steal never allows two simultaneous live holders"
 }
 
 test_lock_live_steal_mutex_is_not_reclaimed() {
@@ -732,6 +831,7 @@ test_stale_watch_lock_reclaimed
 test_live_stale_watch_lock_is_actionable
 test_guard_warnings
 test_lock_single_winner_under_concurrency
+test_lock_sequential_reclaim_is_not_double_win
 test_lock_steals_dead_pid_lock
 test_lock_stale_steal_single_winner_under_concurrency
 test_lock_live_steal_mutex_is_not_reclaimed
