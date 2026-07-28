@@ -47,21 +47,65 @@ run_lock_winner() {
   ' _ "$lib" "$lockdir" "$winfile" "$held" "$hold"
 }
 
-# max_held_sampler <helddir> <maxfile> <stopfile>: launched with `&`, polls
-# <helddir> until <stopfile> appears and records into <maxfile> the running maximum
-# number of simultaneously present held-markers, i.e. the most lock holders ever
-# live at the same instant.
+# max_held_sampler <helddir> <maxfile> <stopfile>: launched with `&` by
+# start_max_held_sampler, polls <helddir> and records into <maxfile> the running
+# maximum number of simultaneously present held-markers, i.e. the most lock holders
+# ever live at the same instant. The count is a nullglob-guarded glob rather than
+# find|wc so a poll costs no forks - these tests are load-sensitive by nature and
+# the sampler must not itself be a source of the load it measures. The loop is
+# bounded on all three of the stop file, the held dir's continued existence, and an
+# iteration cap so an abort (SIGINT, per-file timeout) that prevents the stop file
+# from ever appearing cannot leave a sampler spinning forever.
 max_held_sampler() {
-  local held=$1 maxfile=$2 stop=$3 n max=0
-  printf '0\n' > "$maxfile"
-  while [ ! -e "$stop" ]; do
-    n=$(find "$held" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
-    if [ "$n" -gt "$max" ]; then
-      max=$n
-      printf '%s\n' "$max" > "$maxfile"
-    fi
-    sleep 0.02
-  done
+  local held=$1 maxfile=$2 stop=$3
+  (
+    shopt -s nullglob
+    n=0
+    max=0
+    i=0
+    while [ ! -e "$stop" ] && [ -d "$held" ] && [ "$i" -lt 3000 ]; do
+      set -- "$held"/*
+      n=$#
+      if [ "$n" -gt "$max" ]; then
+        max=$n
+        printf '%s\n' "$max" > "$maxfile"
+      fi
+      i=$((i + 1))
+      sleep 0.02
+    done
+  )
+}
+
+# start_max_held_sampler <casedir>: create the held-marker dir and the sampler's
+# control files under <casedir>, launch max_held_sampler on them, and publish the
+# paths the call site needs as HELD_DIR (pass to run_lock_winner) plus the internal
+# HELD_MAXFILE/HELD_STOP/HELD_SAMPLER_PID. Pair with stop_max_held_sampler.
+start_max_held_sampler() {
+  local dir=$1
+  HELD_DIR="$dir/held"
+  HELD_MAXFILE="$dir/maxheld"
+  HELD_STOP="$dir/stop"
+  mkdir -p "$HELD_DIR"
+  printf '0\n' > "$HELD_MAXFILE"
+  max_held_sampler "$HELD_DIR" "$HELD_MAXFILE" "$HELD_STOP" &
+  HELD_SAMPLER_PID=$!
+}
+
+# stop_max_held_sampler: stop and reap the sampler, then publish its observed peak
+# simultaneous holder count as HELD_MAX. Reaping before reading matters: the sampler
+# rewrites <maxfile> non-atomically, so a concurrent read could see it empty or
+# partial. HELD_MAX is normalized to a non-negative integer, since a non-numeric
+# read would otherwise turn every `[` comparison below into a misleading test error
+# rather than an assertion failure. Call sites assert HELD_MAX -ge 1 as well as
+# -le 1: 0 means the instrumentation never observed a holder it provably should
+# have, which must fail loudly instead of satisfying -le 1 vacuously.
+stop_max_held_sampler() {
+  : > "$HELD_STOP"
+  wait "$HELD_SAMPLER_PID" 2>/dev/null || true
+  HELD_MAX=$(cat "$HELD_MAXFILE" 2>/dev/null || true)
+  case $HELD_MAX in
+    '' | *[!0-9]*) HELD_MAX=0 ;;
+  esac
 }
 
 
@@ -220,33 +264,29 @@ test_lock_single_winner_under_concurrency() {
   # live-holder refusal); do NOT change bin/fm-wake-lib.sh. Assert simultaneity with
   # held-markers plus a sampler instead. See the deterministic companion
   # test_lock_sequential_reclaim_is_not_double_win for the property in isolation.
-  local dir state lockdir held marker maxfile stop sampler i pids pid wins max
+  local dir state lockdir marker i pids pid wins
   dir=$(make_case lock-concurrency)
   state="$dir/state"
   lockdir="$state/.contend.lock"
-  held="$dir/held"
-  mkdir -p "$held"
   marker="$dir/wins"
   : > "$marker"
-  maxfile="$dir/maxheld"
-  stop="$dir/stop"
-  max_held_sampler "$held" "$maxfile" "$stop" &
-  sampler=$!
+  start_max_held_sampler "$dir"
   pids=
   i=1
   while [ "$i" -le 40 ]; do
-    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 1 &
+    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$HELD_DIR" 1 &
     pids="$pids $!"
     i=$((i + 1))
   done
   for pid in $pids; do
     wait "$pid" 2>/dev/null || true
   done
-  : > "$stop"
-  wait "$sampler" 2>/dev/null || true
-  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
+  stop_max_held_sampler
   wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
-  [ "$max" -le 1 ] || fail "expected at most one simultaneous live lock holder, saw $max"
+  # A winner holds its marker for a full second against a 20ms poll, so a sampler
+  # that saw nothing is broken instrumentation, not a passing mutual-exclusion run.
+  [ "$HELD_MAX" -ge 1 ] || fail "sampler never observed a live lock holder, so the simultaneity assertion would pass vacuously"
+  [ "$HELD_MAX" -le 1 ] || fail "expected at most one simultaneous live lock holder, saw $HELD_MAX"
   [ "$wins" -ge 1 ] || fail "no contender ever acquired the lock under concurrency"
   pass "concurrent fm_lock_try_acquire never allows two simultaneous live holders"
 }
@@ -259,32 +299,28 @@ test_lock_sequential_reclaim_is_not_double_win() {
   # reclaiming it. Cumulative winners = 2 (which the old assertion wrongly failed
   # on), yet the two holders never overlap, so at most one is ever live - exactly
   # what is correct. This pins that a dead-pid reclaim is not a mutex violation.
-  local dir state lockdir held marker maxfile stop sampler w1 w2 wins max
+  local dir state lockdir marker w1 w2 wins
   dir=$(make_case lock-sequential-reclaim)
   state="$dir/state"
   lockdir="$state/.contend.lock"
-  held="$dir/held"
-  mkdir -p "$held"
   marker="$dir/wins"
   : > "$marker"
-  maxfile="$dir/maxheld"
-  stop="$dir/stop"
-  max_held_sampler "$held" "$maxfile" "$stop" &
-  sampler=$!
-  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 0.3 &
+  start_max_held_sampler "$dir"
+  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$HELD_DIR" 0.3 &
   w1=$!
   wait "$w1" 2>/dev/null || true
   # Winner 1 is now dead; its lock pid is a dead numeric pid past mid-acquire grace,
   # so the reclaim below is deterministic (mirrors test_lock_steals_dead_pid_lock).
-  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 0.3 &
+  run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$HELD_DIR" 0.3 &
   w2=$!
   wait "$w2" 2>/dev/null || true
-  : > "$stop"
-  wait "$sampler" 2>/dev/null || true
+  stop_max_held_sampler
   wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
-  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
   [ "$wins" -eq 2 ] || fail "expected two sequential cumulative winners, got $wins"
-  [ "$max" -le 1 ] || fail "sequential reclaimers overlapped as live holders (saw $max)"
+  # Both winners provably hold for 0.3s against a 20ms poll, so 0 means the sampler
+  # is broken rather than that the reclaimers stayed disjoint.
+  [ "$HELD_MAX" -ge 1 ] || fail "sampler never observed a live lock holder, so the simultaneity assertion would pass vacuously"
+  [ "$HELD_MAX" -le 1 ] || fail "sequential reclaimers overlapped as live holders (saw $HELD_MAX)"
   pass "sequential dead-pid reclaim is one live holder at a time, not a double winner"
 }
 
@@ -313,36 +349,32 @@ test_lock_stale_steal_single_winner_under_concurrency() {
   # counting flaked here for the identical reason (a late stealer legitimately
   # reclaims after an earlier one holds its window and dies); assert at most one
   # live holder at any instant instead.
-  local dir state lockdir dead held marker maxfile stop sampler i pids pid wins max
+  local dir state lockdir dead marker i pids pid wins
   dir=$(make_case lock-stale-concurrency)
   state="$dir/state"
   lockdir="$state/.contend.lock"
   dead=$(dead_pid)
   mkdir "$lockdir"
   printf '%s\n' "$dead" > "$lockdir/pid"
-  held="$dir/held"
-  mkdir -p "$held"
   marker="$dir/wins"
   : > "$marker"
-  maxfile="$dir/maxheld"
-  stop="$dir/stop"
-  max_held_sampler "$held" "$maxfile" "$stop" &
-  sampler=$!
+  start_max_held_sampler "$dir"
   pids=
   i=1
   while [ "$i" -le 40 ]; do
-    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$held" 1 &
+    run_lock_winner "$state" "$LIB" "$lockdir" "$marker" "$HELD_DIR" 1 &
     pids="$pids $!"
     i=$((i + 1))
   done
   for pid in $pids; do
     wait "$pid" 2>/dev/null || true
   done
-  : > "$stop"
-  wait "$sampler" 2>/dev/null || true
-  max=$(cat "$maxfile" 2>/dev/null || printf '0\n')
+  stop_max_held_sampler
   wins=$(awk 'NF { c++ } END { print c + 0 }' "$marker")
-  [ "$max" -le 1 ] || fail "expected at most one simultaneous stale-lock stealer, saw $max"
+  # A stealer holds its marker for a full second against a 20ms poll, so a sampler
+  # that saw nothing is broken instrumentation, not a passing mutual-exclusion run.
+  [ "$HELD_MAX" -ge 1 ] || fail "sampler never observed a live stale-lock stealer, so the simultaneity assertion would pass vacuously"
+  [ "$HELD_MAX" -le 1 ] || fail "expected at most one simultaneous stale-lock stealer, saw $HELD_MAX"
   [ "$wins" -ge 1 ] || fail "no contender ever stole the dead-pid lock under concurrency"
   pass "concurrent stale-lock steal never allows two simultaneous live holders"
 }
