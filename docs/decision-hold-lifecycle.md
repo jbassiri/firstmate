@@ -24,7 +24,8 @@ Scout teardown calls the script's read-only `verify` subcommand after checking f
 The `--force` path remains the explicit captain-approved discard escape hatch.
 
 The `resolve` subcommand requires a decision file and at least one existing dependent task whose structured `blocked-by` edge points to the hold.
-It records the decision digest and routed task identities as a retry identity in the hold body, clears each dependency edge through tasks-axi, and marks the hold Done only after those writes succeed.
+It records the decision digest and routed task identities as a retry identity in the hold body, clears each routed task's edge to the hold through tasks-axi, and marks the hold Done only after those writes succeed.
+A routed task may carry other blockers; only its edge to the hold is cleared, so such a task stays blocked by whatever else it depends on.
 An exact retry can finish a partial routing operation, while a changed decision or routed-task set is rejected.
 A failed intermediate step leaves the hold open.
 
