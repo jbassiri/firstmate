@@ -410,6 +410,89 @@ test_terminal_single_owner_status_decision_does_not_block_empty_inventory() {
   pass "terminal single-owner stale status decisions do not block empty inventory"
 }
 
+test_multi_dependency_hold_resolves_and_unblocks() {
+  local home id hold show single_dep multi_dep
+  home=$(make_home multi-dep-resolve)
+  id=sample-multi-review
+  mkdir -p "$home/data/$id"
+  tasks_in "$home" add "$id" "Investigate multi-dep sample" --kind scout --repo sample --start >/dev/null \
+    || fail "could not create investigation fixture"
+  write_origin_meta "$home" "$id"
+  cat > "$home/state/$id.status" <<'EOF'
+needs-decision [key=route]: choose route north or route south
+done: report and visual review complete
+EOF
+  printf '# Multi-dep sample review\n\nOne captain choice remains.\n' > "$home/data/$id/report.md"
+
+  hold=$(run_decisions "$home" hold "$id" route \
+    --title "Choose the sample route" --reason "captain route choice pending" --repo sample) \
+    || fail "could not register the route hold"
+  run_decisions "$home" complete "$id" route >/dev/null \
+    || fail "shared completion gate failed"
+
+  # Dependent work: one task blocked ONLY by the hold (tasks-axi renders that
+  # blocked_by unquoted), one task blocked by the hold AND an unrelated blocker
+  # (a comma-joined list, which tasks-axi renders quoted). The quoted rendering is
+  # the case the resolve/unblock membership tests could never match.
+  tasks_in "$home" add sample-unrelated-blocker "Unrelated sample blocker" \
+    --kind ship --repo sample >/dev/null \
+    || fail "could not create unrelated blocker fixture"
+  tasks_in "$home" add sample-single-dep "Single-dependency dependent" \
+    --kind ship --repo sample --blocked-by "$hold" >/dev/null \
+    || fail "could not create single-dependency fixture"
+  tasks_in "$home" add sample-multi-dep "Multi-dependency dependent" \
+    --kind ship --repo sample --blocked-by "$hold" >/dev/null \
+    || fail "could not create multi-dependency fixture"
+  tasks_in "$home" block sample-multi-dep --by sample-unrelated-blocker >/dev/null \
+    || fail "could not add the unrelated blocking edge"
+
+  # Pin the rendered shapes the bug depends on: single-dep unquoted, multi-dep quoted.
+  single_dep=$(tasks_in "$home" show sample-single-dep --full | sed -n 's/^  blocked_by: //p' | head -1)
+  multi_dep=$(tasks_in "$home" show sample-multi-dep --full | sed -n 's/^  blocked_by: //p' | head -1)
+  [ "$single_dep" = "$hold" ] \
+    || fail "single-dependency blocked_by did not render unquoted: $single_dep"
+  [ "$multi_dep" = "\"$hold,sample-unrelated-blocker\"" ] \
+    || fail "multi-dependency blocked_by did not render quoted: $multi_dep"
+
+  printf 'Use route north for the sample system.\n' > "$home/route-decision.txt"
+
+  # Load-bearing case: the routed set includes the quoted multi-dep task. On unfixed
+  # code show_field keeps the surrounding quotes, so the membership test tests
+  # ,"a,b", and matches no id, and resolve exits non-zero ("not durably blocked").
+  # The single-dep task passes by accident, so it is never the only routed task.
+  run_decisions "$home" resolve "$id" route --decision-file "$home/route-decision.txt" \
+    --routed-to sample-single-dep --routed-to sample-multi-dep >/dev/null \
+    || fail "resolve could not close a hold with a multi-dependency routed task"
+
+  # The hold is durably resolved.
+  show=$(tasks_in "$home" show "$hold" --full)
+  assert_contains "$show" "state: done" "multi-dep resolution did not close the hold"
+  assert_contains "$show" "Resolution recorded by fm-decision-hold" \
+    "resolved hold lost its durable decision record"
+
+  # Unblock path: the hold edge is cleared from both dependents; the single-dep task
+  # is fully released, the multi-dep task retains ONLY the unrelated edge. This
+  # exercises the second membership test (the unblock loop) against the quoted render.
+  show=$(tasks_in "$home" show sample-single-dep --full)
+  assert_contains "$show" "blocked: no" "single-dependency task was not released"
+  show=$(tasks_in "$home" show sample-multi-dep --full)
+  assert_contains "$show" "blocked: yes" "multi-dependency task lost its unrelated blocker"
+  multi_dep=$(printf '%s\n' "$show" | sed -n 's/^  blocked_by: //p' | head -1)
+  [ "$multi_dep" = "sample-unrelated-blocker" ] \
+    || fail "multi-dependency task did not retain ONLY the unrelated edge: $multi_dep"
+
+  # Idempotent re-resolve exercises the coupled identity check: show_field now strips
+  # tasks-axi's surrounding quotes from the body, so verify_resolution_identity must
+  # anchor without the leading quote. A quote-strip that omits that coupled change
+  # would leave the body carrying a leading quote the prefix no longer expects and
+  # break this re-resolve path.
+  run_decisions "$home" resolve "$id" route --decision-file "$home/route-decision.txt" \
+    --routed-to sample-single-dep --routed-to sample-multi-dep >/dev/null \
+    || fail "identical multi-dep resolution retry was not idempotent"
+
+  pass "multi-dependency captain holds resolve, unblock only the hold edge, and re-resolve idempotently"
+}
+
 test_secondmate_hold_stays_in_authoritative_home() {
   local parent mate origin hold json
   parent=$(make_home main-routing)
@@ -462,4 +545,5 @@ test_origin_slug_validation_precedes_path_construction
 test_visual_review_uses_shared_completion_owner
 test_none_inventory_and_resolved_prose_do_not_create_holds
 test_terminal_single_owner_status_decision_does_not_block_empty_inventory
+test_multi_dependency_hold_resolves_and_unblocks
 test_secondmate_hold_stays_in_authoritative_home
